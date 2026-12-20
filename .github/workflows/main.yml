@@ -1,5 +1,5 @@
 
-name: Windows RDP 10 Sessions
+name: 10 RDP with One Click Launcher
 
 on:
   workflow_dispatch:
@@ -20,13 +20,13 @@ jobs:
         rdp: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
     steps:
-      - name: Configure RDP
+      - name: Configure Windows RDP
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret is missing."
+            throw "RDP_PASSWORD secret missing"
           }
 
           $secure = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
@@ -38,11 +38,18 @@ jobs:
           }
 
           Add-LocalGroupMember -Group "Administrators" -Member "rdpuser" -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdpuser" -ErrorAction SilentlyContinue
 
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+          Set-ItemProperty `
+            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections -Value 0
 
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          New-NetFirewallRule `
+            -DisplayName "Tailscale RDP Only" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Action Allow
 
       - name: Connect Tailscale
         uses: tailscale/github-action@v3
@@ -59,3 +66,104 @@ jobs:
         shell: pwsh
         run: |
           Start-Sleep -Seconds 21000
+
+  launcher:
+    name: Create One Click Launcher
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Connect Launcher to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: launcher-${{ github.run_id }}
+
+      - name: Find all 10 RDP IPs and create launcher
+        shell: bash
+        run: |
+          mkdir -p launcher
+          PREFIX="rdp-${GITHUB_RUN_ID}-"
+
+          for i in $(seq 1 90); do
+            tailscale status --json > status.json
+
+            jq -r --arg prefix "$PREFIX" '
+              .Peer[]?
+              | select(.HostName | startswith($prefix))
+              | [.HostName, .TailscaleIPs[0]]
+              | @tsv
+            ' status.json > peers.txt
+
+            COUNT=$(wc -l < peers.txt)
+
+            echo "Found $COUNT of 10 RDPs"
+
+            if [ "$COUNT" -ge 10 ]; then
+              break
+            fi
+
+            sleep 10
+          done
+
+          COUNT=$(wc -l < peers.txt)
+
+          if [ "$COUNT" -lt 10 ]; then
+            echo "ERROR: All 10 RDPs were not found."
+            cat peers.txt
+            exit 1
+          fi
+
+          while IFS=$'\t' read -r HOST IP; do
+            N="${HOST##*-}"
+
+            cat > "launcher/RDP-${N}.rdp" <<EOF
+          full address:s:${IP}
+          username:s:rdpuser
+          screen mode id:i:2
+          use multimon:i:0
+          desktopwidth:i:1280
+          desktopheight:i:800
+          session bpp:i:24
+          prompt for credentials:i:0
+          authentication level:i:2
+          EOF
+          done < peers.txt
+
+          cat > launcher/Open-All-RDPs.ps1 <<'EOF'
+          $password = Read-Host "Enter your RDP password" -AsSecureString
+          $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($password)
+
+          try {
+              $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+
+              Get-ChildItem "$PSScriptRoot\RDP-*.rdp" | ForEach-Object {
+                  $ip = (Get-Content $_.FullName |
+                    Where-Object { $_ -match "^full address:s:" }) -replace "^full address:s:", ""
+
+                  cmdkey /generic:"TERMSRV:$ip" /user:"rdpuser" /pass:"$plain" | Out-Null
+                  Start-Process "mstsc.exe" -ArgumentList "`"$($_.FullName)`""
+                  Start-Sleep -Seconds 2
+              }
+          }
+          finally {
+              [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+              Remove-Variable plain -ErrorAction SilentlyContinue
+          }
+          EOF
+
+          cat > launcher/Open-All-RDPs.bat <<'EOF'
+          @echo off
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Open-All-RDPs.ps1"
+          pause
+          EOF
+
+          cd launcher
+          zip -r ../RDP-One-Click-Launcher.zip .
+          cd ..
+
+      - name: Upload RDP Launcher Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RDP-One-Click-Launcher
+          path: RDP-One-Click-Launcher.zip
+          retention-days: 1
