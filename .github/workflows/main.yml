@@ -1,0 +1,61 @@
+
+name: Windows RDP 10 Sessions
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rdp:
+    name: RDP ${{ matrix.rdp }}
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        rdp: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+    steps:
+      - name: Configure RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD secret is missing."
+          }
+
+          $secure = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "rdpuser" -Password $secure
+          } else {
+            New-LocalUser -Name "rdpuser" -Password $secure -PasswordNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "rdpuser" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdpuser" -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: rdp-${{ github.run_id }}-${{ matrix.rdp }}
+
+      - name: Show RDP IP
+        shell: pwsh
+        run: |
+          tailscale ip -4
+
+      - name: Keep RDP Running
+        shell: pwsh
+        run: |
+          Start-Sleep -Seconds 21000
