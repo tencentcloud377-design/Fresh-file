@@ -1,19 +1,1 @@
-      - name: Create RDP Connection File
-        shell: pwsh
-        run: |
-          $ip = (tailscale ip -4).Trim()
-          New-Item -ItemType Directory -Force -Path "RDP-Files"
 
-          @"
-          full address:s:$ip
-          username:s:rdpuser
-          prompt for credentials:i:1
-          screen mode id:i:2
-          "@ | Set-Content "RDP-Files/RDP-${{ matrix.rdp }}.rdp"
-
-      - name: Upload RDP File
-        uses: actions/upload-artifact@v4
-        with:
-          name: RDP-${{ matrix.rdp }}-Connection
-          path: RDP-Files/*.rdp
-          retention-days: 1
